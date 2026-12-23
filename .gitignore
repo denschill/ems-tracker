@@ -1,0 +1,16 @@
+*.exe
+*.log
+*.pending
+*.bin
+*.zip
+*.user
+*.pdb
+*.png
+!phrase.png
+!docs/menu-preview.png
+!docs/hud-preview.png
+tests/
+bin/
+obj/
+.vs/
+.env*
