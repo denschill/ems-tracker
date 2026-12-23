@@ -78,19 +78,14 @@ fn action(ui: &Ui, r: Rect, key: &str, accent: bool) -> bool {
     response.clicked()
 }
 fn date(p: &std::path::Path) -> String {
-    let mut parts = name(p).split('_');
-    let day = parts
-        .next()
-        .unwrap_or_default()
-        .split('-')
-        .rev()
-        .collect::<Vec<_>>()
-        .join(".");
-    format!(
-        "{}   {}",
-        day,
-        parts.next().unwrap_or_default().replace('-', ":")
-    )
+    let Some((dt, id)) = session_info(p) else {
+        return String::new();
+    };
+    if id == 0 {
+        dt.format("%d.%m.%Y   %H:%M:%S").to_string()
+    } else {
+        format!("№{id:04}   {}", dt.format("%d.%m.%Y   %H:%M"))
+    }
 }
 fn valid_token(token: &str) -> bool {
     token.split_once(':').is_some_and(|(a, b)| {
@@ -214,6 +209,25 @@ impl Options {
             )
         }
     }
+    fn fit_counts(&self, c: [usize; 4]) -> (Vec2, [f32; 6]) {
+        let mut size = self.size();
+        let mut widths = self.widths();
+        let mut widest = 0f32;
+        for i in 0..4 {
+            if self.visible[i] {
+                let extra = (c[i].to_string().len().saturating_sub(2) as f32) * 9.;
+                widest = widest.max(extra);
+                widths[i] += extra;
+                if self.side < 2 {
+                    size.x += extra;
+                }
+            }
+        }
+        if self.side >= 2 {
+            size.x += widest;
+        }
+        (size, widths)
+    }
     fn paint(
         &self,
         ui: &Ui,
@@ -224,7 +238,7 @@ impl Options {
         flash: Option<(usize, Instant)>,
     ) {
         let p = ui.painter();
-        let size = self.size();
+        let (size, widths) = self.fit_counts(c);
         let s = self
             .scale
             .min((area.width() - 8.) / size.x)
@@ -267,7 +281,7 @@ impl Options {
         if vert && self.labels {
             p.line_segment([at(13., row), at(size.x - 13., row)], divider);
         }
-        for (i, &w) in self.widths().iter().enumerate() {
+        for (i, &w) in widths.iter().enumerate() {
             if !self.visible[i] {
                 continue;
             }
@@ -281,7 +295,19 @@ impl Options {
                 4 => Color32::WHITE,
                 _ => Color32::from_rgb(51, 174, 248),
             };
-            icon(p, i, at(ix, cy), s, color);
+            let age = flash
+                .filter(|(k, _)| *k == i)
+                .map(|(_, t)| t.elapsed().as_secs_f32())
+                .unwrap_or(1.);
+            let pulse = (std::f32::consts::PI * (age / 0.42).min(1.)).sin();
+            if pulse > 0.01 {
+                p.circle_filled(
+                    at(ix, cy),
+                    s * (11. + 5. * pulse),
+                    color.gamma_multiply(0.18 * pulse),
+                );
+            }
+            icon(p, i, at(ix, cy), s * (1. + pulse * 0.24), color);
             if vert && self.labels {
                 text(
                     at(39., cy),
@@ -329,11 +355,11 @@ impl Options {
                     let age = t.elapsed().as_secs_f32();
                     if k == i && age < 1. {
                         p.text(
-                            at(end - 9., cy - 13. - age * 15.),
+                            at(end - 9., cy - 14. - (1. - (1. - age).powi(3)) * 21.),
                             Align2::CENTER_BOTTOM,
                             "+1",
                             bold(15. * s),
-                            MINT.gamma_multiply(1. - age),
+                            MINT.gamma_multiply(1. - age * age),
                         );
                     }
                 }
@@ -344,6 +370,10 @@ impl Options {
     }
 }
 pub struct App {
+    watch: bool,
+    warning: bool,
+    reason: &'static str,
+    changed: Instant,
     bind: Binding,
     draft: Binding,
     listening: bool,
@@ -367,7 +397,8 @@ pub struct App {
     flash: Option<(usize, Instant)>,
     tg: String,
     closing: bool,
-    finished: bool,
+    menu_pos: Option<Pos2>,
+    paint_ack: Option<std::sync::mpsc::Sender<()>>,
     smoke: bool,
     frames: usize,
     update: Arc<AtomicBool>,
@@ -431,9 +462,9 @@ impl App {
         let mut dirs = dirs(&home);
         if let Some(root) = &storage {
             dirs.extend(crate::shift::dirs(root));
-            dirs.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+            dirs.sort_by_cached_key(|p| std::cmp::Reverse(session_info(p)));
         }
-        let files = dirs.iter().map(|d| shots(d)).collect();
+        let files = dirs.iter().map(|d| journal(shots(d))).collect();
         let update = Arc::new(AtomicBool::new(false));
         let flag = update.clone();
         if !smoke {
@@ -467,6 +498,13 @@ impl App {
             });
         }
         Self {
+            watch: fs::read_to_string(home.join("camera.cfg"))
+                .unwrap_or_default()
+                .trim()
+                != "0",
+            warning: false,
+            reason: "Бодикамера: нет точки записи",
+            changed: Instant::now(),
             bind: Binding::load(&home),
             draft: Binding::load(&home),
             listening: false,
@@ -490,7 +528,8 @@ impl App {
             flash: None,
             tg: "–".into(),
             closing: false,
-            finished: false,
+            menu_pos: None,
+            paint_ack: None,
             smoke,
             frames: 0,
             update,
@@ -509,7 +548,11 @@ impl App {
         if self.smoke {
             return;
         }
-        let listener = match self.bind.listen() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let listener = match self
+            .bind
+            .listen_for_shift(Some((stop.clone(), ctx.clone())))
+        {
             Ok(l) => l,
             Err(e) => {
                 self.info = e;
@@ -525,10 +568,14 @@ impl App {
             self.home.clone(),
             self.token.clone(),
             self.chat.clone(),
+            self.watch,
+            stop,
+            ctx.clone(),
         ) {
             Err(e) => self.info = e.to_string(),
             Ok(session) => {
                 self.started = Instant::now();
+                self.menu_pos = ctx.input(|i| i.viewport().outer_rect.map(|r| r.min));
                 self.listener = Some(listener);
                 self.session = Some(session);
                 self.info.clear();
@@ -543,13 +590,17 @@ impl App {
         }
     }
     fn position(&self, ctx: &Context, x: f32, y: f32, w: f32, h: f32) {
-        let size = (self.opt.size() * self.opt.scale
+        let mut size = (self.opt.fit_counts([1_000_000; 4]).0 * self.opt.scale
             + if self.opt.side >= 2 {
                 vec2(26., 62.)
             } else {
                 vec2(20., 94.)
             })
         .min(vec2(w, h));
+        if self.watch {
+            size.x = size.x.max(306.).min(w);
+            size.y = size.y.max(self.opt.size().y * self.opt.scale + 104.).min(h)
+        }
         let cx = x + (w - size.x) / 2.;
         let cy = y + (h - size.y) / 2.;
         let point = match self.opt.side {
@@ -560,6 +611,65 @@ impl App {
         };
         ctx.send_viewport_cmd(Cmd::InnerSize(size));
         ctx.send_viewport_cmd(Cmd::OuterPosition(point));
+    }
+    fn notice(&self, ui: &Ui, alpha: f32, t: f32) {
+        if alpha <= 0. {
+            return;
+        }
+        let p = ui.painter();
+        let area = ui.max_rect();
+        let y = if self.opt.side == 1 {
+            area.top() + 23. + (1. - alpha) * 9.
+        } else {
+            area.bottom() - 23. - (1. - alpha) * 9.
+        };
+        let center = pos2(area.center().x, y);
+        let r = Rect::from_center_size(center, vec2(286., 37.));
+        let tint = Color32::from_rgb(255, 147, 114).gamma_multiply(alpha);
+        p.rect(
+            r,
+            12.,
+            Color32::from_rgb(48, 28, 30).gamma_multiply(alpha),
+            Stroke::new(1_f32, tint.gamma_multiply(0.5)),
+            StrokeKind::Inside,
+        );
+        let c = center - vec2(123., 0.);
+        let pulse = (1. + (t * 4.).sin()) * 0.5;
+        p.circle_filled(c, 6. + pulse * 4., tint.gamma_multiply(0.20 * (1. - pulse)));
+        p.circle_filled(c, 4.2, tint);
+        p.text(
+            center + vec2(9., 0.),
+            Align2::CENTER_CENTER,
+            self.reason,
+            bold(15.),
+            Color32::WHITE.gamma_multiply(alpha),
+        );
+    }
+    fn return_home(&mut self, ctx: &Context, dir: PathBuf) {
+        self.listener.take();
+        self.paint_ack = None;
+        self.session.take();
+        self.closing = false;
+        self.warning = false;
+        self.flash = None;
+        self.tg = "–".into();
+        self.tally = [0; 4];
+        self.selected = 0;
+        self.thumbs.clear();
+        self.page = 0;
+        self.changed = Instant::now();
+        self.files.insert(0, journal(shots(&dir)));
+        self.dirs.insert(0, dir);
+        ctx.send_viewport_cmd(Cmd::MousePassthrough(false));
+        ctx.send_viewport_cmd(Cmd::WindowLevel(WindowLevel::Normal));
+        ctx.send_viewport_cmd(Cmd::Minimized(false));
+        ctx.send_viewport_cmd(Cmd::Visible(true));
+        ctx.send_viewport_cmd(Cmd::InnerSize(vec2(800., 568.)));
+        if let Some(pos) = self.menu_pos.take() {
+            ctx.send_viewport_cmd(Cmd::OuterPosition(pos));
+        }
+        ctx.send_viewport_cmd(Cmd::Focus);
+        ctx.request_repaint();
     }
     fn overlay(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
@@ -574,9 +684,29 @@ impl App {
                 .store(true, Ordering::Relaxed);
             ctx.send_viewport_cmd(Cmd::CancelClose);
         }
+        if self.paint_ack.is_some()
+            && ctx.input(|i| {
+                i.events
+                    .iter()
+                    .any(|ev| matches!(ev, Event::Screenshot { .. }))
+            })
+        {
+            if let Some(ack) = self.paint_ack.take() {
+                let _ = ack.send(());
+            }
+        }
+        let mut done = None;
         for m in self.session.as_ref().unwrap().rx.try_iter() {
             match m {
-                Msg::Count(c, k) => {
+                Msg::Restore(c) => {
+                    self.tally = c;
+                    self.flash = None;
+                    self.paint_ack = None;
+                }
+                Msg::Count(c, k, ack) => {
+                    self.info.clear();
+                    self.paint_ack = Some(ack);
+                    ctx.send_viewport_cmd(Cmd::Screenshot(Default::default()));
                     self.tally = c;
                     self.flash = Some((k, Instant::now()))
                 }
@@ -584,19 +714,31 @@ impl App {
                     let d = ctx.pixels_per_point();
                     self.position(&ctx, x as f32 / d, y as f32 / d, w as f32 / d, h as f32 / d)
                 }
+                Msg::Camera(missing, reason) => {
+                    self.warning = missing;
+                    if missing {
+                        self.reason = reason
+                    }
+                }
                 Msg::Status(s) => self.tg = s,
                 Msg::Error(s) => self.info = s,
-                Msg::Done => self.finished = true,
+                Msg::Done(dir) => done = Some(dir),
             }
         }
-        if self.finished {
-            ctx.send_viewport_cmd(Cmd::Close);
+        if let Some(dir) = done {
+            self.return_home(&ctx, dir);
             return;
         }
         let t = self.started.elapsed().as_secs();
         let clock = format!("{:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60);
         self.opt
             .paint(ui, ui.max_rect(), self.tally, &clock, &self.tg, self.flash);
+        let fade = ctx.animate_bool_with_time(
+            Id::new("body-alert"),
+            self.warning && !self.closing && self.info.is_empty(),
+            0.32,
+        );
+        self.notice(ui, fade, self.started.elapsed().as_secs_f32());
         if self.closing || !self.info.is_empty() {
             ui.painter().text(
                 ui.max_rect().center_bottom(),
@@ -628,6 +770,7 @@ impl App {
         let (a, b) = data.split_once('\n').unwrap_or(("", ""));
         self.token = a.into();
         self.chat = b.into();
+        self.changed = Instant::now();
         self.page = page;
     }
     fn main_page(&mut self, ui: &mut Ui) {
@@ -712,8 +855,160 @@ impl App {
             ))
         }
     }
+    fn preferences(&mut self, ui: &mut Ui) {
+        txt(ui, 38., 115., "Настройки", 29., Color32::WHITE, true);
+        let p = ui.painter();
+        let location = ["Сверху", "Снизу", "Слева", "Справа"][self.opt.side];
+        let values = [
+            format!("{}  ·  {:.0}%", location, self.opt.scale * 100.),
+            self.bind.label(),
+            if self.chat.is_empty() {
+                "Выключен".into()
+            } else {
+                "Настроен".into()
+            },
+        ];
+        for (i, (id, title, sub, color)) in [
+            (1, "Оверлей", "Расположение, счётчики и подписи", MINT),
+            (
+                5,
+                "Горячая клавиша",
+                "Завершение смены и сохранение отчёта",
+                COLORS[3],
+            ),
+            (2, "Telegram", "Подключение бота и проверка связи", BLUE),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = rect(38., 154. + i as f32 * 98., 724., 86.);
+            let t = target(ui, title, r);
+            let y = r.center().y;
+            p.rect_filled(
+                r,
+                16.,
+                if t.hovered() {
+                    Color32::from_rgb(46, 49, 57)
+                } else {
+                    TILE
+                },
+            );
+            let c = pos2(85., y);
+            p.rect_filled(
+                Rect::from_center_size(c, vec2(48., 48.)),
+                14.,
+                color.gamma_multiply(0.14),
+            );
+            let stroke = Stroke::new(1.8_f32, color);
+            match id {
+                1 => {
+                    p.rect_stroke(
+                        Rect::from_center_size(c - vec2(0., 2.), vec2(25., 16.)),
+                        3.,
+                        stroke,
+                        StrokeKind::Middle,
+                    );
+                    p.line_segment([c + vec2(-6., 10.), c + vec2(6., 10.)], stroke);
+                    p.line_segment([c + vec2(-8., -5.), c + vec2(8., -5.)], stroke);
+                }
+                5 => {
+                    p.rect_stroke(
+                        Rect::from_center_size(c, vec2(28., 19.)),
+                        3.,
+                        stroke,
+                        StrokeKind::Middle,
+                    );
+                    for dx in -2..=2 {
+                        for dy in [-4., 0.] {
+                            p.circle_filled(c + vec2(dx as f32 * 4.5, dy), 1.1, color);
+                        }
+                    }
+                    p.line_segment([c + vec2(-6., 5.), c + vec2(6., 5.)], stroke);
+                }
+                _ => icon(p, 5, c, 1.32, color),
+            }
+            txt(ui, 129., y - 13., title, 18., Color32::WHITE, true);
+            txt(ui, 129., y + 15., sub, 14., GREY, false);
+            p.text(
+                pos2(698., y),
+                Align2::RIGHT_CENTER,
+                &values[i],
+                FontId::proportional(15.),
+                GREY,
+            );
+            p.add(Shape::line(
+                vec![pos2(721., y - 6.), pos2(727., y), pos2(721., y + 6.)],
+                Stroke::new(1.8_f32, GREY),
+            ));
+            if t.clicked() {
+                self.navigate(id)
+            }
+        }
+        let r = rect(38., 448., 724., 86.);
+        let t = target(ui, "body-toggle", r);
+        if t.clicked() {
+            let next = !self.watch;
+            if fs::write(self.home.join("camera.cfg"), if next { "1" } else { "0" }).is_ok() {
+                self.watch = next;
+                self.info.clear()
+            } else {
+                self.info = "Не удалось сохранить настройку".into()
+            }
+        }
+        p.rect_filled(
+            r,
+            16.,
+            if t.hovered() {
+                Color32::from_rgb(46, 49, 57)
+            } else {
+                TILE
+            },
+        );
+        let c = pos2(85., 491.);
+        let amber = Color32::from_rgb(255, 170, 103);
+        p.rect_filled(
+            Rect::from_center_size(c, vec2(48., 48.)),
+            14.,
+            amber.gamma_multiply(0.14),
+        );
+        p.rect_stroke(
+            Rect::from_center_size(c, vec2(19., 26.)),
+            5.,
+            Stroke::new(1.8_f32, amber),
+            StrokeKind::Middle,
+        );
+        p.circle_stroke(c - vec2(0., 3.), 4.4, Stroke::new(1.8_f32, amber));
+        p.circle_filled(c + vec2(0., 7.), 1.7, amber);
+        txt(ui, 129., 478., "Боди-камера", 18., Color32::WHITE, true);
+        txt(
+            ui,
+            129.,
+            506.,
+            "Следить за красной точкой и движением таймера",
+            14.,
+            GREY,
+            false,
+        );
+        let progress = ui
+            .ctx()
+            .animate_bool_with_time(Id::new("cam-switch"), self.watch, 0.16);
+        p.rect_filled(
+            rect(685., 480., 42., 22.),
+            11.,
+            if self.watch {
+                MINT
+            } else {
+                Color32::from_gray(80)
+            },
+        );
+        p.circle_filled(
+            pos2(696. + progress * 20., 491.),
+            8.,
+            if self.watch { DARK } else { Color32::WHITE },
+        );
+    }
     fn keys(&mut self, ui: &mut Ui) {
-        txt(ui, 38., 110., "Настройки", 27., Color32::WHITE, true);
+        txt(ui, 38., 110., "Горячая клавиша", 27., Color32::WHITE, true);
         txt(
             ui,
             38.,
@@ -810,7 +1105,7 @@ impl App {
                     Ok(_) => {
                         if self.draft.save(&self.home).is_ok() {
                             self.bind = self.draft;
-                            self.navigate(0)
+                            self.navigate(6)
                         } else {
                             self.info = "Не удалось записать сочетание.".into()
                         }
@@ -1109,7 +1404,7 @@ impl App {
                     if native::protect(&mut bytes, true)
                         .is_some_and(|v| fs::write(self.home.join("settings.bin"), v).is_ok())
                     {
-                        self.navigate(0)
+                        self.navigate(6)
                     } else {
                         self.feedback = Some(Err("Не удалось записать настройки.".into()))
                     }
@@ -1242,14 +1537,7 @@ impl App {
                             } else {
                                 let file = &self.files[self.selected][idx];
                                 let k = kind(file);
-                                let time = name(file)
-                                    .split('_')
-                                    .nth(1)
-                                    .unwrap_or("")
-                                    .chars()
-                                    .take(8)
-                                    .collect::<String>()
-                                    .replace('-', ":");
+                                let time = photo_time(file);
                                 txt(ui, 53., y, &time, 15., GREY, false);
                                 if k < 4 {
                                     icon(ui.painter(), k, pos2(152., y), 0.9, COLORS[k]);
@@ -1326,16 +1614,78 @@ impl eframe::App for App {
         [0.; 4]
     }
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        if self.smoke && self.frames == 0 && std::env::args().nth(1).as_deref() == Some("--cycle") {
+            self.frames = 1;
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.session = Some(Shift {
+                rx,
+                stop: Arc::new(AtomicBool::new(false)),
+            });
+            self.opt = Options::read(&self.home);
+            self.tally = [0; 4];
+            self.menu_pos = ctx.input(|i| i.viewport().outer_rect.map(|r| r.min));
+            ctx.send_viewport_cmd(Cmd::MousePassthrough(true));
+            ctx.send_viewport_cmd(Cmd::InnerSize(vec2(940., 150.)));
+            let root = self
+                .home
+                .join("mock")
+                .join("Смена 0001 — 01.01.2026 в 10-00-00");
+            let wake = ctx.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                let (ack, done) = std::sync::mpsc::channel();
+                tx.send(Msg::Count([1, 0, 0, 0], 0, ack)).unwrap();
+                wake.request_repaint();
+                let ok = done.recv_timeout(Duration::from_secs(3)).is_ok();
+                if ok {
+                    let _ = std::fs::write("first-event.log", "ack");
+                }
+                let _ = tx.send(Msg::Done(root));
+                wake.request_repaint();
+            });
+        }
+        if self.smoke && std::env::args().nth(1).as_deref() == Some("--cycle") {
+            ctx.input(|i| {
+                for e in &i.events {
+                    if let Event::Screenshot { image, .. } = e {
+                        let buf: Vec<_> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
+                        let file = if self.session.is_some() {
+                            "cycle-hud.png"
+                        } else {
+                            "cycle-menu.png"
+                        };
+                        let _ = image::save_buffer(
+                            file,
+                            &buf,
+                            image.width() as u32,
+                            image.height() as u32,
+                            image::ColorType::Rgba8,
+                        );
+                    }
+                }
+            });
+            if self.session.is_none() {
+                self.frames += 1;
+                if self.frames == 14 {
+                    ctx.send_viewport_cmd(Cmd::Screenshot(Default::default()));
+                }
+                if self.frames >= 24 {
+                    ctx.send_viewport_cmd(Cmd::Close);
+                    return;
+                }
+                ctx.request_repaint_after(Duration::from_millis(20));
+            }
+        }
         if self.session.is_some() {
             CentralPanel::default()
                 .frame(Frame::NONE)
                 .show(ctx, |ui| self.overlay(ui));
             return;
         }
-        if self.smoke {
+        if self.smoke && std::env::args().nth(1).as_deref() != Some("--cycle") {
             self.frames += 1;
             let i = (self.frames - 1) / 7;
-            if i >= 10 {
+            if i >= 12 {
                 ctx.send_viewport_cmd(Cmd::Close);
                 return;
             }
@@ -1350,8 +1700,10 @@ impl eframe::App for App {
                 "keys",
                 "compact",
                 "compact-side",
+                "preferences",
+                "warning",
             ][i];
-            self.page = [0, 1, 1, 2, 3, 1, 1, 5, 1, 1][i];
+            self.page = [0, 1, 1, 2, 3, 1, 1, 5, 1, 1, 6, 1][i];
             if i == 2 {
                 self.saved = Some(Instant::now());
             }
@@ -1371,7 +1723,9 @@ impl eframe::App for App {
                             buf,
                         )
                         .unwrap();
-                        let size = if i == 5 || i == 6 || i >= 8 {
+                        let size = if i == 11 {
+                            vec2(650., 142.) * dpi
+                        } else if matches!(i, 5 | 6 | 8 | 9) {
                             self.opt.size() * dpi + vec2(20., 20.)
                         } else {
                             vec2(frame.width() as f32, frame.height() as f32)
@@ -1391,7 +1745,17 @@ impl eframe::App for App {
                 }
             });
             ctx.request_repaint();
-            if i == 5 || i == 6 || i >= 8 {
+            if i == 11 {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    let a = Rect::from_center_size(ui.max_rect().center(), vec2(650., 142.));
+                    ui.scope_builder(UiBuilder::new().max_rect(a), |ui| {
+                        self.opt.paint(ui, a, [1, 0, 0, 0], "00:04:35", "OK", None);
+                        self.notice(ui, 1., 0.);
+                    });
+                });
+                return;
+            }
+            if matches!(i, 5 | 6 | 8 | 9) {
                 CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
                     self.opt
                         .paint(ui, ui.max_rect(), [27, 5, 8, 3], "01:12:34", "OK", None)
@@ -1415,41 +1779,58 @@ impl eframe::App for App {
             {
                 ctx.send_viewport_cmd(Cmd::StartDrag)
             }
-            p.rect_filled(rect(34., 20., 32., 32.), 10., MINT);
-            for size in [vec2(6., 18.), vec2(18., 6.)] {
-                p.rect_filled(Rect::from_center_size(pos2(50., 36.), size), 1.5, DARK);
-            }
-            txt(ui, 78., 36., "EMS Tracker", 18., Color32::WHITE, true);
-            for (page, title, x, w) in [
-                (0, "Главная", 203., 91.),
-                (3, "Смены", 294., 80.),
-                (1, "Оверлей", 374., 95.),
-                (2, "Telegram", 469., 101.),
-                (5, "Настройки", 570., 111.),
-            ] {
-                let r = rect(x, 18., w, 36.);
-                let t = target(ui, &format!("tab{page}"), r);
-                let active = self.page == page || page == 3 && self.page == 4;
-                if active || t.hovered() {
-                    p.rect_filled(
-                        r,
-                        10.,
-                        if active {
-                            Color32::from_rgb(34, 55, 51)
-                        } else {
-                            TILE
-                        },
-                    );
+            if self.page == 0 {
+                p.rect_filled(rect(34., 20., 32., 32.), 10., MINT);
+                for size in [vec2(6., 18.), vec2(18., 6.)] {
+                    p.rect_filled(Rect::from_center_size(pos2(50., 36.), size), 1.5, DARK);
                 }
-                p.text(
-                    r.center(),
-                    Align2::CENTER_CENTER,
-                    title,
-                    bold(15.),
-                    if active { MINT } else { GREY },
+                txt(ui, 78., 36., "EMS Tracker", 18., Color32::WHITE, true);
+            } else {
+                let inside = matches!(self.page, 1 | 2 | 5);
+                let back = target(ui, "back", rect(24., 15., 153., 42.));
+                let color = if back.hovered() { MINT } else { Color32::WHITE };
+                p.add(Shape::line(
+                    vec![pos2(48., 29.), pos2(41., 36.), pos2(48., 43.)],
+                    Stroke::new(2_f32, color),
+                ));
+                txt(
+                    ui,
+                    62.,
+                    36.,
+                    if inside {
+                        "Настройки"
+                    } else {
+                        "На главную"
+                    },
+                    16.,
+                    color,
+                    true,
                 );
-                if t.clicked() {
-                    self.navigate(page)
+                if back.clicked() {
+                    self.navigate(if inside { 6 } else { 0 })
+                }
+            }
+            if matches!(self.page, 0 | 3 | 4) {
+                let r = rect(542., 16., 137., 40.);
+                let gear = target(ui, "preferences", r);
+                let col = if gear.hovered() {
+                    MINT
+                } else {
+                    Color32::from_gray(214)
+                };
+                if gear.hovered() {
+                    p.rect_filled(r, 11., TILE);
+                }
+                let center = pos2(562., 36.);
+                p.circle_stroke(center, 7.1, Stroke::new(2_f32, col));
+                p.circle_stroke(center, 2.6, Stroke::new(1.6_f32, col));
+                for i in 0..8 {
+                    let v = Vec2::angled(i as f32 * std::f32::consts::FRAC_PI_4);
+                    p.line_segment([center + v * 7., center + v * 10.], Stroke::new(3_f32, col));
+                }
+                txt(ui, 582., 36., "Настройки", 15., col, true);
+                if gear.clicked() {
+                    self.navigate(6)
                 }
             }
             for (id, x) in [(10, 713.), (9, 756.)] {
@@ -1475,11 +1856,19 @@ impl eframe::App for App {
                     })
                 }
             }
+            if !self.smoke {
+                let f = (self.changed.elapsed().as_secs_f32() / 0.17).min(1.);
+                ui.set_opacity(0.3 + 0.7 * (1. - (1. - f).powi(3)));
+                if f < 1. {
+                    ctx.request_repaint();
+                }
+            }
             match self.page {
                 0 => self.main_page(ui),
                 1 => self.settings(ui),
                 2 => self.telegram(ui),
                 5 => self.keys(ui),
+                6 => self.preferences(ui),
                 _ => self.history(ui),
             }
             if !self.info.is_empty() {
@@ -1527,7 +1916,9 @@ mod tests {
             };
             let _ = ctx.run(input, |ctx| {
                 CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
-                    if app.page == 2 {
+                    if app.page == 6 {
+                        app.preferences(ui)
+                    } else if app.page == 2 {
                         app.telegram(ui)
                     } else {
                         app.settings(ui)
@@ -1553,6 +1944,15 @@ mod tests {
         app.home = std::env::temp_dir().join(format!("ems-buttons-{}", std::process::id()));
         fs::create_dir_all(&app.home).unwrap();
         app.opt.side = 0;
+        app.page = 6;
+        click(305., 217., &mut app);
+        assert_eq!(app.page, 1);
+        app.page = 6;
+        click(305., 305., &mut app);
+        assert_eq!(app.page, 5);
+        app.page = 6;
+        click(305., 395., &mut app);
+        assert_eq!(app.page, 2);
         app.page = 1;
         click(720., 112., &mut app);
         assert_eq!(app.opt.side, 3);
@@ -1575,5 +1975,83 @@ mod tests {
         let mut enc = native::protect(&mut dummy, true).unwrap();
         assert_ne!(dummy, enc);
         assert_eq!(native::protect(&mut enc, false).unwrap(), dummy);
+    }
+}
+#[cfg(test)]
+mod lifecycle {
+    use super::*;
+    #[test]
+    fn two_shifts_same_window() {
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, true);
+        let root = std::env::temp_dir().join(format!("ems-cycle-{}", std::process::id()));
+        let home = root.join("settings");
+        fs::create_dir_all(&home).unwrap();
+        app.dirs.clear();
+        app.files.clear();
+        for n in 1..=2 {
+            let stop = Arc::new(AtomicBool::new(true));
+            let session = start(
+                root.clone(),
+                home.clone(),
+                String::new(),
+                String::new(),
+                false,
+                stop,
+                ctx.clone(),
+            )
+            .unwrap();
+            app.session = Some(session);
+            app.closing = true;
+            app.warning = true;
+            app.tally = [9; 4];
+            app.menu_pos = Some(pos2(130., 80.));
+            let since = Instant::now();
+            loop {
+                let output = ctx.run(RawInput::default(), |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        if app.session.is_some() {
+                            app.overlay(ui)
+                        } else {
+                            app.main_page(ui)
+                        }
+                    });
+                });
+                if app.session.is_none() {
+                    let cmds = &output.viewport_output[&ViewportId::ROOT].commands;
+                    assert!(cmds
+                        .iter()
+                        .any(|c| matches!(c, Cmd::MousePassthrough(false))));
+                    assert!(cmds
+                        .iter()
+                        .any(|c| matches!(c, Cmd::WindowLevel(WindowLevel::Normal))));
+                    assert!(cmds
+                        .iter()
+                        .any(|c| matches!(c,Cmd::InnerSize(size) if *size==vec2(800.,568.))));
+                    assert!(cmds
+                        .iter()
+                        .any(|c| matches!(c,Cmd::OuterPosition(pos) if *pos==pos2(130.,80.))));
+                    assert!(cmds.iter().any(|c| matches!(c, Cmd::Focus)));
+                    assert!(!cmds.iter().any(|c| matches!(c, Cmd::Close)));
+                    break;
+                }
+                assert!(since.elapsed() < Duration::from_secs(3));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(app.page, 0);
+            assert!(!app.warning && !app.closing);
+            assert_eq!(app.tally, [0; 4]);
+            assert_eq!(app.dirs.len(), n);
+            assert_eq!(app.files.len(), n);
+            assert!(app.dirs[0].join("Итог.txt").is_file());
+        }
+        for dir in app.dirs {
+            fs::remove_file(dir.join("Итог.txt")).unwrap();
+            fs::remove_dir(dir.join("preview")).unwrap();
+            fs::remove_dir(dir).unwrap();
+        }
+        fs::remove_file(home.join("last-shift.cfg")).unwrap();
+        fs::remove_dir(home).unwrap();
+        fs::remove_dir(root).unwrap();
     }
 }

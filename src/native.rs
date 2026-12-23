@@ -67,7 +67,20 @@ pub fn game() -> Option<(isize, [i32; 4])> {
         ))
     }
 }
-pub fn grab(handle: isize, [x, y, w, h]: [i32; 4]) -> Option<RgbaImage> {
+pub fn grab(handle: isize, area: [i32; 4]) -> Option<RgbaImage> {
+    capture(handle, area, SRCCOPY)
+}
+pub fn after_present(handle: isize, area: [i32; 4]) -> Option<RgbaImage> {
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmFlush() -> i32;
+    }
+    unsafe {
+        DwmFlush();
+    }
+    capture(handle, area, SRCCOPY | CAPTUREBLT)
+}
+fn capture(handle: isize, [x, y, w, h]: [i32; 4], rop: u32) -> Option<RgbaImage> {
     unsafe {
         if GetForegroundWindow() as isize != handle || w <= 0 || h <= 0 {
             return None;
@@ -79,7 +92,7 @@ pub fn grab(handle: isize, [x, y, w, h]: [i32; 4]) -> Option<RgbaImage> {
         let mem = CreateCompatibleDC(dc);
         let bitmap = CreateCompatibleBitmap(dc, w, h);
         let prev = SelectObject(mem, bitmap);
-        let ok = BitBlt(mem, 0, 0, w, h, dc, x, y, SRCCOPY);
+        let ok = BitBlt(mem, 0, 0, w, h, dc, x, y, rop);
         SelectObject(mem, prev);
         let mut info: BITMAPINFO = std::mem::zeroed();
         info.bmiHeader.biSize = 40;

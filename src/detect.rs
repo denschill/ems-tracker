@@ -6,23 +6,65 @@ pub struct Detector {
 }
 #[derive(Default)]
 struct State {
-    last: Vec<bool>,
-    next: Vec<bool>,
+    last: Vec<u8>,
+    next: Vec<u8>,
     missed: u32,
 }
 pub struct Hit {
     pub kind: usize,
     pub rect: [u32; 4],
-    pub key: Vec<bool>,
+    pub key: Vec<u8>,
 }
-fn similar(a: &[bool], b: &[bool]) -> bool {
-    !a.is_empty()
-        && a.len() == b.len()
-        && a.chunks(60)
-            .zip(b.chunks(60))
-            .all(|(u, v)| u.iter().zip(v).filter(|(i, j)| i != j).count() < 12)
+const W: usize = 92;
+const H: usize = 30;
+// Compare local strokes after compensating for the toast's subpixel motion.
+fn similar(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != W * H || b.len() != W * H {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    // First register the entire ID to half-sample precision. Then allow each
+    // digit to shift by one sample to account for the toast scaling in.
+    let mut best = (u32::MAX, 0, 0);
+    for dy in -2i32..=2 {
+        for dx in -4i32..=4 {
+            let mut cost = 0u32;
+            for x in 5..W - 5 {
+                for y in 2..H - 2 {
+                    let i = (x as i32 + dx) as usize * H + (y as i32 + dy) as usize;
+                    cost += a[x * H + y].abs_diff(b[i]) as u32;
+                }
+            }
+            best = best.min((cost, dx, dy));
+        }
+    }
+    let (_, dx, dy) = best;
+    for start in (0..W - 8).step_by(8) {
+        let mut least = u32::MAX;
+        for shift in -1..=1 {
+            let mut err = 0;
+            for x in start..(start + 16).min(W) {
+                let nx = x as i32 + dx + shift;
+                if !(0..W as i32).contains(&nx) {
+                    continue;
+                }
+                for y in 2..H - 2 {
+                    let delta =
+                        a[x * H + y].abs_diff(b[nx as usize * H + (y as i32 + dy) as usize]) as u32;
+                    err += delta * delta;
+                }
+            }
+            least = least.min(err);
+        }
+        if least > 1_000_000 {
+            return false;
+        }
+    }
+    true
 }
-fn score(img: &RgbaImage, t: &GrayImage, x: i32, y: i32, s: f32) -> f32 {
+pub(crate) fn score(img: &RgbaImage, t: &GrayImage, x: i32, y: i32, s: f32) -> f32 {
     if x < 0
         || y < 0
         || x + (t.width() as f32 * s).ceil() as i32 >= img.width() as i32
@@ -150,15 +192,27 @@ impl Detector {
                     }
                     k = word.1;
                 }
-                let mut key = vec![];
-                let off = [94, 128, 49, 49][k];
-                for i in 0..44 {
-                    for j in 0..15 {
-                        let px = (l + ((off + i) as f32 * s).round() as i32).min(w as i32 - 1);
-                        let py = (t + (j as f32 * s).round() as i32).min(h as i32 - 1);
-                        key.push(img.get_pixel(px as u32, py as u32)[1] > 145)
+                if k == 1 {
+                    // Revive toasts end with a player ID. Reject continuing prose.
+                    let bright = |a: f32, b: f32| {
+                        let mut count = 0;
+                        for yy in t + (3. * s) as i32..t + (14. * s) as i32 {
+                            for xx in l + (a * s) as i32..l + (b * s) as i32 {
+                                if img
+                                    .get_pixel_checked(xx as u32, yy as u32)
+                                    .is_some_and(|p| p[0].min(p[1]).min(p[2]) > 155)
+                                {
+                                    count += 1;
+                                }
+                            }
+                        }
+                        count
+                    };
+                    if bright(128., 145.) < 3 || bright(190., 219.) > 2 {
+                        continue;
                     }
                 }
+                let key = fingerprint(img, k, l, t, s);
                 let width = ((if k >= 2 { 225. } else { 183. }) * s) as u32;
                 hits.push(Hit {
                     kind: k,
@@ -206,5 +260,139 @@ impl Detector {
             out.push(hit);
         }
         out
+    }
+}
+#[cfg(test)]
+mod regression {
+    use super::*;
+    #[test]
+    fn toast_animation() {
+        let Some(dir) = std::env::var_os("EMS_PAIR") else {
+            return;
+        };
+        let read = |file: &str| {
+            let img = image::open(std::path::Path::new(&dir).join(file))
+                .unwrap()
+                .to_rgba8();
+            let (w, h) = img.dimensions();
+            let cw = h * 66 / 100;
+            image::imageops::crop_imm(&img, (w - cw) / 2, h - h / 4, cw, h / 4).to_image()
+        };
+        let paths = ["0001_16-49-27-222_0.png", "0002_16-49-27-718_0.png"]
+            .map(|n| std::path::Path::new(&dir).join(n));
+        assert_eq!(crate::shift::journal(paths.to_vec()).len(), 1);
+        let first = read("0001_16-49-27-222_0.png");
+        let second = read("0002_16-49-27-718_0.png");
+        let mut d = Detector::new();
+        let a = d.detect(&first);
+        let b = d.detect(&second);
+        assert_eq!((a.len(), b.len()), (1, 1));
+        assert!(similar(&a[0].key, &b[0].key));
+        assert_eq!(d.events(&first).len(), 1);
+        for _ in 0..8 {
+            assert!(d.events(&second).is_empty(), "repeated event");
+            assert!(d.events(&first).is_empty());
+        }
+        for _ in 0..6 {
+            assert!(d.events(&second).is_empty(), "stable duplicate");
+        }
+        let mut changed = second.clone();
+        let (x, y) = (b[0].rect[0] + 132, b[0].rect[1]);
+        for i in 0..10 {
+            for j in 0..23 {
+                changed.put_pixel(x + i, y + j, *second.get_pixel(x + i + 10, y + j));
+            }
+        }
+        assert!(!similar(&b[0].key, &d.detect(&changed)[0].key));
+        assert!(d.events(&changed).is_empty());
+        assert_eq!(d.events(&changed).len(), 1);
+    }
+}
+
+fn fingerprint(img: &RgbaImage, k: usize, l: i32, t: i32, s: f32) -> Vec<u8> {
+    let (w, h) = img.dimensions();
+    let mut key = vec![];
+    let off = [94, 128, 49, 49][k];
+
+    for i in 0..W {
+        for j in 0..H {
+            let px = l as f32 + (off as f32 + i as f32 * 0.5) * s;
+            let py = t as f32 + j as f32 * 0.5 * s;
+            let x = (px as u32).min(w - 2);
+            let y = (py as u32).min(h - 2);
+            let v = |y| {
+                img.get_pixel(x, y)[1] as f32 * (1. - px.fract())
+                    + img.get_pixel(x + 1, y)[1] as f32 * px.fract()
+            };
+            key.push((v(y) * (1. - py.fract()) + v(y + 1) * py.fract()) as u8);
+        }
+    }
+    let low = *key.iter().min().unwrap() as f32;
+    let high = *key.iter().max().unwrap() as f32;
+    for p in &mut key {
+        *p = (((*p as f32 - low) / (high - low).max(1.) - 0.12) * 335.) as u8;
+    }
+    key
+}
+pub fn duplicate_previews(a: &RgbaImage, b: &RgbaImage) -> bool {
+    let valid = |p: &RgbaImage| {
+        p.width() > 95
+            && p.width() < 850
+            && (9.0..11.1).contains(&(p.width() as f32 / p.height() as f32))
+    };
+    if !valid(a) || !valid(b) {
+        return false;
+    }
+    let key = |p: &RgbaImage| fingerprint(p, 0, 0, 0, (p.width() as f32 + 0.5) / 183.);
+    let x = key(a);
+    let y = key(b);
+    x.iter().filter(|&&n| n > 160).count() > 75 && similar(&x, &y)
+}
+#[cfg(test)]
+#[test]
+fn second_pair() {
+    let Some(dir) = std::env::var_os("EMS_SECOND") else {
+        return;
+    };
+    let paths = ["0001_16-59-10-908_0.png", "0002_16-59-11-427_0.png"]
+        .map(|n| std::path::Path::new(&dir).join(n));
+    let mut d = Detector::new();
+    let crops = paths.each_ref().map(|p| {
+        let img = image::open(p).unwrap().to_rgba8();
+        let (w, h) = img.dimensions();
+        let cw = h * 66 / 100;
+        image::imageops::crop_imm(&img, (w - cw) / 2, h - h / 4, cw, h / 4).to_image()
+    });
+    let hist = crate::shift::journal(paths.to_vec()).len();
+    let mut count = 0;
+    for i in [0, 1, 1, 1, 0, 0, 1, 1] {
+        count += d.events(&crops[i]).len();
+    }
+    assert_eq!((hist, count), (1, 1));
+}
+
+#[test]
+fn inventory_toast() {
+    let Some(path) = std::env::var_os("EMS_INVENTORY") else {
+        return;
+    };
+    let f = image::open(path).unwrap().to_rgba8();
+    let (w, h) = f.dimensions();
+    let cw = h * 66 / 100;
+    let region = image::imageops::crop_imm(&f, (w - cw) / 2, h - h / 4, cw, h / 4).to_image();
+    for scale in [1., 0.75, 0.5, 1.5] {
+        let img = image::imageops::resize(
+            &region,
+            (cw as f32 * scale) as u32,
+            (region.height() as f32 * scale) as u32,
+            image::imageops::FilterType::Triangle,
+        );
+        let hits = Detector::new().detect(&img);
+        assert!(
+            hits.is_empty(),
+            "scale {scale}, kind {}, rect {:?}",
+            hits[0].kind,
+            hits[0].rect
+        );
     }
 }

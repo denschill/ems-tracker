@@ -117,6 +117,12 @@ impl Binding {
         })
     }
     pub fn listen(self) -> Result<Listener, String> {
+        self.listen_for_shift(None)
+    }
+    pub fn listen_for_shift(
+        self,
+        wake: Option<(Arc<AtomicBool>, eframe::egui::Context)>,
+    ) -> Result<Listener, String> {
         let trigger = Arc::new(AtomicBool::new(false));
         let signal = trigger.clone();
         let (ready, started) = mpsc::sync_channel(1);
@@ -134,6 +140,10 @@ impl Binding {
             {
                 if PeekMessageW(&mut msg, hwnd, WM_HOTKEY, WM_HOTKEY, PM_REMOVE) != 0 {
                     signal.store(true, Ordering::Release);
+                    if let Some((flag, ctx)) = &wake {
+                        flag.store(true, Ordering::Release);
+                        ctx.request_repaint();
+                    }
                     break;
                 }
             }

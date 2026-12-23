@@ -1,6 +1,6 @@
 [package]
 name="ems-tracker"
-version="1.1.0-beta.3"
+version="1.1.0-beta.9"
 edition="2021"
 
 [dependencies]
@@ -15,6 +15,3 @@ debug=0
 [profile.release]
 opt-level=2
 strip=true
-
-
-

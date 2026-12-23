@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod app;
+mod bodycam;
 mod detect;
 mod hotkey;
 mod native;
@@ -49,7 +50,9 @@ fn main() {
         verify(&args[2]);
         return;
     }
-    let smoke = args.get(1).is_some_and(|s| s == "--smoke");
+    let smoke = args
+        .get(1)
+        .is_some_and(|s| s == "--smoke" || s == "--cycle");
     if !smoke && !native::single() {
         return;
     }
