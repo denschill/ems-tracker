@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 mod app;
 mod detect;
+mod hotkey;
 mod native;
 mod shift;
 use detect::*;

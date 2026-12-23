@@ -1,11 +1,8 @@
 use image::RgbaImage;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::{
-    Foundation::*,
-    Graphics::Gdi::*,
-    Security::Cryptography::*,
-    System::Threading::*,
-    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    Foundation::*, Graphics::Gdi::*, Security::Cryptography::*, System::Threading::*,
+    UI::WindowsAndMessaging::*,
 };
 pub fn protect(data: &mut [u8], encrypt: bool) -> Option<Vec<u8>> {
     unsafe {
@@ -25,13 +22,6 @@ pub fn protect(data: &mut [u8], encrypt: bool) -> Option<Vec<u8>> {
         let out = std::slice::from_raw_parts(dst.pbData, dst.cbData as usize).to_vec();
         LocalFree(dst.pbData.cast());
         Some(out)
-    }
-}
-pub fn stop() -> bool {
-    unsafe {
-        [VK_CONTROL, VK_SHIFT, VK_F10]
-            .iter()
-            .all(|k| GetAsyncKeyState(*k as i32) < 0)
     }
 }
 pub fn game() -> Option<(isize, [i32; 4])> {
@@ -125,5 +115,39 @@ pub fn single() -> bool {
         let name: Vec<u16> = "UMSTrackerLocal\0".encode_utf16().collect();
         let lock = CreateMutexW(null(), 0, name.as_ptr());
         !lock.is_null() && GetLastError() != ERROR_ALREADY_EXISTS
+    }
+}
+
+// Ask the shell for Documents so redirected folders work too.
+pub fn documents() -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHGetFolderPathW(
+            owner: *mut std::ffi::c_void,
+            folder: i32,
+            token: *mut std::ffi::c_void,
+            flags: u32,
+            path: *mut u16,
+        ) -> i32;
+    }
+    let mut path = [0u16; 260];
+    let hr = unsafe { SHGetFolderPathW(null_mut(), 5, null_mut(), 0, path.as_mut_ptr()) };
+    if hr != 0 {
+        return None;
+    }
+    let len = path.iter().position(|&v| v == 0)?;
+    let root = std::path::PathBuf::from(std::ffi::OsString::from_wide(&path[..len]));
+    root.is_absolute().then_some(root)
+}
+#[cfg(test)]
+mod folder_test {
+    #[test]
+    fn documents_path() {
+        let root = super::documents().expect("Documents folder is unavailable");
+        assert!(root.is_absolute());
+        if let Some(expected) = std::env::var_os("EMS_TEST_DOCUMENTS") {
+            assert_eq!(root, std::path::PathBuf::from(expected));
+        }
     }
 }

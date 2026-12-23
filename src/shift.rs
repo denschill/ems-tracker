@@ -124,8 +124,9 @@ fn save(dir: &Path, frame: &image::RgbaImage, hit: &Hit, num: usize) -> io::Resu
     let _ = preview.save(dir.join("preview").join(file.file_name().unwrap()));
     Ok(file)
 }
-pub fn start(home: PathBuf, token: String, chat: String) -> io::Result<Shift> {
+pub fn start(home: PathBuf, legacy: PathBuf, token: String, chat: String) -> io::Result<Shift> {
     let start = Local::now();
+    fs::create_dir_all(&home)?;
     let dir = home.join(start.format("%Y-%m-%d_%H-%M-%S_%3f").to_string());
     fs::create_dir(&dir)?;
     fs::create_dir(dir.join("preview"))?;
@@ -160,7 +161,7 @@ pub fn start(home: PathBuf, token: String, chat: String) -> io::Result<Shift> {
                 }
                 let _ = end.send(());
             });
-            for old in dirs(&home) {
+            for old in dirs(&home).into_iter().chain(dirs(&legacy)) {
                 for f in shots(&old).into_iter().chain([old.join("Итог.txt")]) {
                     if f.exists()
                         && fs::read_to_string(pending(&f))

@@ -1,3 +1,4 @@
+use crate::hotkey::{Binding, Listener};
 use crate::{detect::*, native, shift::*};
 use eframe::egui::{ViewportCommand as Cmd, *};
 use std::{
@@ -140,13 +141,14 @@ fn probe(key: String, chat: String) -> Result<String, String> {
 #[path = "icons.rs"]
 mod icons;
 use icons::icon;
-const WIDTHS: [f32; 6] = [140., 77., 77., 77., 119., 75.];
+const WIDTHS: [f32; 6] = [133., 148., 154., 163., 119., 75.];
 #[derive(Clone, PartialEq)]
 struct Options {
     visible: [bool; 6],
     scale: f32,
     alpha: u8,
     side: usize,
+    labels: bool,
 }
 impl Options {
     fn read(home: &std::path::Path) -> Self {
@@ -164,6 +166,7 @@ impl Options {
                 .unwrap_or(1.)
                 .clamp(0.75, 1.5),
             alpha: v.get(7).and_then(|v| v.parse().ok()).unwrap_or(226),
+            labels: v.get(9) != Some(&"0"),
             side: v.get(8).and_then(|v| v.parse().ok()).unwrap_or(0).min(3),
         }
     }
@@ -176,24 +179,37 @@ impl Options {
             .join(" ");
         fs::write(
             home.join("overlay.cfg"),
-            format!("{flags} {} {} {}", self.scale, self.alpha, self.side),
+            format!(
+                "{flags} {} {} {} {} v2",
+                self.scale, self.alpha, self.side, self.labels as u8
+            ),
         )
         .is_ok()
+    }
+    fn widths(&self) -> [f32; 6] {
+        if self.labels {
+            WIDTHS
+        } else {
+            [77., 77., 77., 77., 119., 75.]
+        }
     }
     fn size(&self) -> Vec2 {
         if self.side >= 2 {
             vec2(
-                181.,
-                46. + self.visible.iter().filter(|&&v| v).count() as f32 * 35.,
+                if self.labels { 196. } else { 118. },
+                (if self.labels { 46. } else { 14. })
+                    + self.visible.iter().filter(|&&v| v).count() as f32 * 35.,
             )
         } else {
             vec2(
-                88. + WIDTHS
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| self.visible[*i])
-                    .map(|(_, w)| *w)
-                    .sum::<f32>(),
+                (if self.labels { 88. } else { 37. })
+                    + self
+                        .widths()
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| self.visible[*i])
+                        .map(|(_, w)| *w)
+                        .sum::<f32>(),
                 39.,
             )
         }
@@ -233,21 +249,25 @@ impl Options {
             );
         };
         let y = if vert { 21. } else { 19.5 };
-        p.circle_filled(at(17., y), 4.4 * s, MINT);
-        p.text(
-            at(30., y),
-            Align2::LEFT_CENTER,
-            "EMS",
-            bold(15. * s),
-            Color32::WHITE,
-        );
-        let mut x = 81.;
-        let mut row = 40.;
-        let divider = Stroke::new(1_f32, Color32::from_white_alpha(70));
-        if vert {
-            p.line_segment([at(13., row), at(168., row)], divider);
+        if self.labels || !vert {
+            p.circle_filled(at(17., y), 4.4 * s, MINT);
         }
-        for (i, &w) in WIDTHS.iter().enumerate() {
+        if self.labels {
+            p.text(
+                at(30., y),
+                Align2::LEFT_CENTER,
+                "EMS",
+                bold(15. * s),
+                Color32::WHITE,
+            );
+        }
+        let mut x = if self.labels { 81. } else { 30. };
+        let mut row = if self.labels { 40. } else { 7. };
+        let divider = Stroke::new(1_f32, Color32::from_white_alpha(70));
+        if vert && self.labels {
+            p.line_segment([at(13., row), at(size.x - 13., row)], divider);
+        }
+        for (i, &w) in self.widths().iter().enumerate() {
             if !self.visible[i] {
                 continue;
             }
@@ -262,7 +282,7 @@ impl Options {
                 _ => Color32::from_rgb(51, 174, 248),
             };
             icon(p, i, at(ix, cy), s, color);
-            if vert {
+            if vert && self.labels {
                 text(
                     at(39., cy),
                     Align2::LEFT_CENTER,
@@ -276,7 +296,7 @@ impl Options {
                     ][i],
                 );
             }
-            let end = if vert { 165. } else { x + w - 15. };
+            let end = if vert { size.x - 15. } else { x + w - 15. };
             if i == 5 {
                 let pos = at(end - 6., cy);
                 match tg {
@@ -295,15 +315,8 @@ impl Options {
             } else {
                 let value = if i == 4 {
                     clock.to_string()
-                } else if !vert && i == 0 {
-                    let n = c[0];
-                    let word = match (n % 100, n % 10) {
-                        (11..=14, _) => "таблеток",
-                        (_, 1) => "таблетка",
-                        (_, 2..=4) => "таблетки",
-                        _ => "таблеток",
-                    };
-                    format!("{n} {word}")
+                } else if !vert && self.labels {
+                    format!("{} {}", LABELS[i], c[i])
                 } else {
                     c[i].to_string()
                 };
@@ -331,7 +344,12 @@ impl Options {
     }
 }
 pub struct App {
+    bind: Binding,
+    draft: Binding,
+    listening: bool,
+    listener: Option<Listener>,
     home: PathBuf,
+    storage: Option<PathBuf>,
     page: u8,
     opt: Options,
     token: String,
@@ -405,7 +423,16 @@ impl App {
             .and_then(|v| String::from_utf8(v).ok())
             .unwrap_or_default();
         let (token, chat) = credentials.split_once('\n').unwrap_or(("", ""));
-        let dirs = dirs(&home);
+        let storage = if smoke {
+            Some(home.join("mock"))
+        } else {
+            native::documents().map(|d| d.join("EMS Tracker").join("Смены"))
+        };
+        let mut dirs = dirs(&home);
+        if let Some(root) = &storage {
+            dirs.extend(crate::shift::dirs(root));
+            dirs.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+        }
         let files = dirs.iter().map(|d| shots(d)).collect();
         let update = Arc::new(AtomicBool::new(false));
         let flag = update.clone();
@@ -440,6 +467,11 @@ impl App {
             });
         }
         Self {
+            bind: Binding::load(&home),
+            draft: Binding::load(&home),
+            listening: false,
+            listener: None,
+            storage,
             opt: Options::read(&home),
             home,
             token: token.into(),
@@ -477,10 +509,27 @@ impl App {
         if self.smoke {
             return;
         }
-        match start(self.home.clone(), self.token.clone(), self.chat.clone()) {
+        let listener = match self.bind.listen() {
+            Ok(l) => l,
+            Err(e) => {
+                self.info = e;
+                return;
+            }
+        };
+        let Some(storage) = self.storage.clone() else {
+            self.info = "Папка «Документы» недоступна".into();
+            return;
+        };
+        match start(
+            storage,
+            self.home.clone(),
+            self.token.clone(),
+            self.chat.clone(),
+        ) {
             Err(e) => self.info = e.to_string(),
             Ok(session) => {
                 self.started = Instant::now();
+                self.listener = Some(listener);
                 self.session = Some(session);
                 self.info.clear();
                 if !self.chat.is_empty() {
@@ -514,7 +563,9 @@ impl App {
     }
     fn overlay(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        if native::stop() || ctx.input(|i| i.viewport().close_requested()) {
+        if self.listener.as_ref().is_some_and(Listener::pressed)
+            || ctx.input(|i| i.viewport().close_requested())
+        {
             self.closing = true;
             self.session
                 .as_ref()
@@ -562,6 +613,8 @@ impl App {
         ctx.request_repaint_after(Duration::from_millis(45));
     }
     fn navigate(&mut self, page: u8) {
+        self.listening = false;
+        self.draft = self.bind;
         self.info.clear();
         self.saved = None;
         self.check = None;
@@ -644,14 +697,12 @@ impl App {
             GREY,
             false,
         );
-        txt(
-            ui,
-            492.,
-            514.,
-            "Завершить смену   Ctrl + Shift + F10",
-            14.,
+        ui.painter().text(
+            pos2(762., 514.),
+            Align2::RIGHT_CENTER,
+            format!("Завершить смену   {}", self.bind.label()),
+            FontId::proportional(14.),
             GREY,
-            false,
         );
         if self.update.load(Ordering::Relaxed)
             && action(ui, rect(580., 108., 181., 38.), "Новая версия", false)
@@ -659,6 +710,118 @@ impl App {
             ui.ctx().open_url(OpenUrl::new_tab(
                 "https://github.com/denschill/ems-tracker/releases",
             ))
+        }
+    }
+    fn keys(&mut self, ui: &mut Ui) {
+        txt(ui, 38., 110., "Настройки", 27., Color32::WHITE, true);
+        txt(
+            ui,
+            38.,
+            153.,
+            "Сочетание действует во время смены, даже когда игра в фокусе.",
+            15.,
+            GREY,
+            false,
+        );
+        let p = ui.painter();
+        p.rect_filled(rect(38., 192., 724., 120.), 16., TILE);
+        txt(ui, 60., 228., "Завершение смены", 18., Color32::WHITE, true);
+        txt(
+            ui,
+            60.,
+            270.,
+            "Остановить запись и сохранить отчёт",
+            14.,
+            GREY,
+            false,
+        );
+        let r = rect(438., 224., 300., 55.);
+        let resp = target(ui, "capture", r);
+        p.rect(
+            r,
+            12.,
+            DARK,
+            Stroke::new(
+                1_f32,
+                if self.listening || resp.hovered() {
+                    MINT
+                } else {
+                    Color32::from_gray(77)
+                },
+            ),
+            StrokeKind::Inside,
+        );
+        let label = self.draft.label();
+        p.text(
+            r.center(),
+            Align2::CENTER_CENTER,
+            if self.listening {
+                "Нажмите сочетание…"
+            } else {
+                &label
+            },
+            bold(17.),
+            MINT,
+        );
+        if self.listening {
+            let focused = ui.ctx().input(|i| i.focused);
+            if !focused {
+                self.listening = false
+            } else if let Some(key) = ui
+                .ctx()
+                .input(|i| i.events.iter().find_map(Binding::capture))
+            {
+                match key {
+                    Ok(new) => {
+                        if let Some(key) = new {
+                            self.draft = key
+                        }
+                        self.listening = false;
+                        self.info.clear()
+                    }
+                    Err(msg) => self.info = msg.into(),
+                }
+            }
+        }
+        if resp.clicked() {
+            self.listening = !self.listening;
+            self.info.clear()
+        }
+        txt(
+            ui,
+            39.,
+            351.,
+            if self.listening {
+                "Нажмите клавиши одновременно. Для отмены нажмите Esc."
+            } else {
+                "Нажмите на сочетание, введите новое и нажмите «Сохранить»."
+            },
+            15.,
+            GREY,
+            false,
+        );
+        txt(ui,39.,386.,"F1–F24, Insert, Delete, Home, End, Page Up, Page Down. Буквы и цифры — с Ctrl, Alt или Shift.",14.,GREY,false);
+        if action(ui, rect(38., 449., 180., 47.), "Сохранить", true) {
+            if self.listening {
+                self.info = "Сначала введите сочетание или нажмите Esc.".into()
+            } else {
+                match self.draft.listen() {
+                    Err(e) => self.info = e,
+                    Ok(_) => {
+                        if self.draft.save(&self.home).is_ok() {
+                            self.bind = self.draft;
+                            self.navigate(0)
+                        } else {
+                            self.info = "Не удалось записать сочетание.".into()
+                        }
+                    }
+                }
+            }
+        }
+        if action(ui, rect(232., 449., 215., 47.), "По умолчанию", false) {
+            self.listening = false;
+            self.info.clear();
+            self.draft = Binding::default()
         }
     }
     fn settings(&mut self, ui: &mut Ui) {
@@ -816,6 +979,29 @@ impl App {
         if action(ui, rect(234., 481., 162., 46.), "Показать всё", false) {
             self.opt.visible = [true; 6]
         }
+        let label_rect = rect(588., 484., 174., 40.);
+        if target(ui, "labels", label_rect).clicked() {
+            self.opt.labels = !self.opt.labels
+        }
+        txt(ui, 636., 504., "Подписи", 15., Color32::WHITE, false);
+        p.rect_filled(
+            rect(726., 494., 36., 20.),
+            10.,
+            if self.opt.labels {
+                MINT
+            } else {
+                Color32::from_gray(76)
+            },
+        );
+        p.circle_filled(
+            pos2(if self.opt.labels { 752. } else { 736. }, 504.),
+            7.4,
+            if self.opt.labels {
+                DARK
+            } else {
+                Color32::WHITE
+            },
+        );
         if before != self.opt {
             self.saved = None
         }
@@ -987,11 +1173,17 @@ impl App {
             );
         }
         if action(ui, rect(600., 92., 162., 40.), "Открыть папку", false) {
-            open(if detail {
-                &self.dirs[self.selected]
+            if detail {
+                open(&self.dirs[self.selected])
+            } else if let Some(root) = &self.storage {
+                if fs::create_dir_all(root).is_ok() {
+                    open(root)
+                } else {
+                    self.info = "Не удалось открыть папку смен.".into()
+                }
             } else {
-                &self.home
-            })
+                self.info = "Папка «Документы» недоступна.".into()
+            }
         }
         let n = if detail {
             self.files[self.selected].len()
@@ -1143,18 +1335,28 @@ impl eframe::App for App {
         if self.smoke {
             self.frames += 1;
             let i = (self.frames - 1) / 7;
-            if i >= 7 {
+            if i >= 10 {
                 ctx.send_viewport_cmd(Cmd::Close);
                 return;
             }
             let file = [
-                "home", "settings", "side", "telegram", "history", "hud", "vertical",
+                "home",
+                "settings",
+                "side",
+                "telegram",
+                "history",
+                "hud",
+                "vertical",
+                "keys",
+                "compact",
+                "compact-side",
             ][i];
-            self.page = [0, 1, 1, 2, 3, 1, 1][i];
+            self.page = [0, 1, 1, 2, 3, 1, 1, 5, 1, 1][i];
             if i == 2 {
                 self.saved = Some(Instant::now());
             }
-            self.opt.side = if i == 2 || i == 6 { 3 } else { 0 };
+            self.opt.labels = i < 8;
+            self.opt.side = if i == 2 || i == 6 || i == 9 { 3 } else { 0 };
             if self.frames % 7 == 3 {
                 ctx.send_viewport_cmd(Cmd::Screenshot(Default::default()))
             }
@@ -1169,7 +1371,7 @@ impl eframe::App for App {
                             buf,
                         )
                         .unwrap();
-                        let size = if i >= 5 {
+                        let size = if i == 5 || i == 6 || i >= 8 {
                             self.opt.size() * dpi + vec2(20., 20.)
                         } else {
                             vec2(frame.width() as f32, frame.height() as f32)
@@ -1189,7 +1391,7 @@ impl eframe::App for App {
                 }
             });
             ctx.request_repaint();
-            if i >= 5 {
+            if i == 5 || i == 6 || i >= 8 {
                 CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
                     self.opt
                         .paint(ui, ui.max_rect(), [27, 5, 8, 3], "01:12:34", "OK", None)
@@ -1219,10 +1421,11 @@ impl eframe::App for App {
             }
             txt(ui, 78., 36., "EMS Tracker", 18., Color32::WHITE, true);
             for (page, title, x, w) in [
-                (0, "Главная", 219., 95.),
-                (3, "Смены", 314., 87.),
-                (1, "Оверлей", 401., 99.),
-                (2, "Telegram", 500., 107.),
+                (0, "Главная", 203., 91.),
+                (3, "Смены", 294., 80.),
+                (1, "Оверлей", 374., 95.),
+                (2, "Telegram", 469., 101.),
+                (5, "Настройки", 570., 111.),
             ] {
                 let r = rect(x, 18., w, 36.);
                 let t = target(ui, &format!("tab{page}"), r);
@@ -1276,6 +1479,7 @@ impl eframe::App for App {
                 0 => self.main_page(ui),
                 1 => self.settings(ui),
                 2 => self.telegram(ui),
+                5 => self.keys(ui),
                 _ => self.history(ui),
             }
             if !self.info.is_empty() {
@@ -1298,6 +1502,7 @@ mod tests {
         assert_eq!(opt.alpha, 196);
         opt.visible = [true, false, true, false, true, false];
         opt.side = 3;
+        opt.labels = false;
         opt.scale = 1.25;
         opt.alpha = 160;
         assert!(opt.save(&dir));
@@ -1306,6 +1511,7 @@ mod tests {
         assert_eq!(loaded.alpha, opt.alpha);
         assert_eq!(loaded.scale, opt.scale);
         assert_eq!(loaded.side, 3);
+        assert!(!loaded.labels);
         fs::remove_file(dir.join("overlay.cfg")).unwrap();
         fs::remove_dir(dir).unwrap();
     }
